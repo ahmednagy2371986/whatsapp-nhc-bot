@@ -1,6 +1,6 @@
 {
-  "groupName": "ليالى NHC الكرويه",
-  "groupId": "120363406535674666@g.us",
+  "groupName": "ليالى الكوره",
+  "groupId": "",
   "messageText": "ناجى",
   "timezoneOffsetHours": 3,
   "targetHour24": 13,
@@ -10,5 +10,5 @@
   "maxJitterMs": 380,
   "simulateHumanTyping": true,
   "maxWaitUnlockMinutes": 5,
-  "lastSentDate": "2026-11-29"
+  "lastSentDate": ""
 }

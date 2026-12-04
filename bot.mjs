@@ -169,19 +169,25 @@ function waitUntilExact(targetTrueMs, offsetMs) {
 async function findGroup(sock, cfg) {
   const groupsObj = await sock.groupFetchAllParticipating();
   const groups = Object.values(groupsObj || {});
-
-  if (cfg.groupId && groupsObj[cfg.groupId]) {
-    return { target: groupsObj[cfg.groupId], allGroups: groups };
-  }
-
   const targetNorm = normalizeName(cfg.groupName);
 
+  // 1. Exact normalized subject match first (handles renames or new groups cleanly)
   let match = groups.find((g) => normalizeName(g.subject) === targetNorm);
   if (match) return { target: match, allGroups: groups };
 
+  // 2. Saved groupId if its subject still contains target or if groupName didn't match directly
+  if (cfg.groupId && groupsObj[cfg.groupId]) {
+    const byId = groupsObj[cfg.groupId];
+    if (normalizeName(byId.subject).includes(targetNorm)) {
+      return { target: byId, allGroups: groups };
+    }
+  }
+
+  // 3. Substring normalized match
   match = groups.find((g) => normalizeName(g.subject).includes(targetNorm));
   if (match) return { target: match, allGroups: groups };
 
+  // 4. All-tokens normalized match
   const tokens = targetNorm.split(' ').filter(Boolean);
   if (tokens.length > 0) {
     match = groups.find((g) => {
@@ -189,6 +195,11 @@ async function findGroup(sock, cfg) {
       return tokens.every((t) => gNorm.includes(t));
     });
     if (match) return { target: match, allGroups: groups };
+  }
+
+  // 5. Fallback to saved groupId if group was temporarily renamed with emojis/other text
+  if (cfg.groupId && groupsObj[cfg.groupId]) {
+    return { target: groupsObj[cfg.groupId], allGroups: groups };
   }
 
   return { target: null, allGroups: groups };
@@ -226,7 +237,7 @@ async function run() {
   const modeName = isSetup ? 'SETUP' : isDryRun ? 'DRY-RUN' : isTestMe ? 'TEST-ME' : 'LIVE';
 
   const config = loadConfig();
-  log(`Starting Cloud WhatsApp NHC Bot | mode=${modeName}`);
+  log(`Starting Cloud WhatsApp Bot (${config.groupName}) | mode=${modeName}`);
 
   const keyHex = getOrCreateKeyHex(isSetup);
 
