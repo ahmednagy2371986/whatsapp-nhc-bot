@@ -1,4 +1,4 @@
-name: Sunday 1PM WhatsApp NHC Sender
+name: Sunday 1PM WhatsApp - ليالى الكوره
 
 on:
   workflow_dispatch:
