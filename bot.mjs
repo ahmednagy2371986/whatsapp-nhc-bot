@@ -241,7 +241,12 @@ async function run() {
 
   const keyHex = getOrCreateKeyHex(isSetup);
 
-  if (!isSetup) {
+  if (isSetup) {
+    // Always start with a clean auth_info directory during setup so a fresh QR is shown
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+  } else {
     if (fs.existsSync(ENC_FILE)) {
       const count = decryptAuthFolder(keyHex);
       log(`Decrypted ${count} session files from session.enc`);
