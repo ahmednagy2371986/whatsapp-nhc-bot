@@ -12,9 +12,6 @@ on:
           - live
           - test-me
           - dry-run
-  schedule:
-    # Backup trigger at 09:42 UTC (12:42 PM UTC+3) every Sunday in case cron-job.org is paused
-    - cron: '42 9 * * 0'
 
 concurrency:
   group: whatsapp-nhc-sunday-bot
@@ -26,14 +23,20 @@ permissions:
 jobs:
   send-whatsapp:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 18
     env:
       TZ: Asia/Riyadh
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
       - name: Checkout repository (latest session)
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
+
+      - name: Pull latest main (sync session & lastSentDate across queued runs)
+        run: |
+          git pull --ff-only origin main || true
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -44,12 +47,24 @@ jobs:
       - name: Install dependencies
         run: npm ci || npm install --no-audit --no-fund
 
-      - name: Run WhatsApp Bot
+      - name: Run WhatsApp Bot (with automatic self-healing supervisor)
         id: run_bot
         env:
           SESSION_KEY: ${{ secrets.SESSION_KEY }}
           BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
-        run: node bot.mjs
+        run: |
+          for attempt in 1 2 3 4; do
+            echo "=== WhatsApp Bot Attempt #${attempt} ==="
+            if node bot.mjs; then
+              echo "Bot completed successfully on attempt #${attempt}."
+              exit 0
+            fi
+            code=$?
+            echo "Attempt #${attempt} exited with code ${code}; restarting in 2s..."
+            sleep 2
+          done
+          echo "All 4 supervisor attempts failed."
+          exit 1
 
       - name: Save updated encrypted session & lastSentDate back to repo
         if: always()
@@ -59,8 +74,8 @@ jobs:
           git add session.enc config.json || true
           if ! git diff --cached --quiet; then
             git commit -m "chore: sync encrypted whatsapp session [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            git pull --rebase origin main
+            git push origin HEAD:main
           else
             echo "No session changes to commit."
           fi
