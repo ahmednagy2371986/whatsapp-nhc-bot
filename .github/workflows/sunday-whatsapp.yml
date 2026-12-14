@@ -55,11 +55,14 @@ jobs:
         run: |
           for attempt in 1 2 3 4; do
             echo "=== Supervisor Process Run #${attempt} ==="
-            if node bot.mjs; then
+            set +e
+            node bot.mjs
+            code=$?
+            set -e
+            if [ "${code}" -eq 0 ]; then
               echo "Bot completed successfully on supervisor run #${attempt}."
               exit 0
             fi
-            code=$?
             now_hms=$(TZ=Asia/Riyadh date +%H%M%S)
             if [ "${BOT_MODE}" = "live" ] && [ "${now_hms}" -ge 130200 ]; then
               echo "Reached end of 2-minute post-1PM window (${now_hms}); stopping supervisor."
