@@ -123,11 +123,6 @@ async function syncClockOffset() {
   return 0;
 }
 
-/**
- * Resolves the live WhatsApp Web protocol version directly from web.whatsapp.com
- * first (preventing status=405 when static Baileys JSON lags behind Meta),
- * with fallback to fetchLatestBaileysVersion.
- */
 async function resolveWaWebVersion(preferFallback = false) {
   if (!preferFallback && typeof fetchLatestWaWebVersion === 'function') {
     try {
@@ -191,13 +186,14 @@ function formatLocalClock(trueMs, tzOffsetHours = 3) {
   return `${hh}:${mm}:${ss}.${ms}`;
 }
 
-function waitUntilExact(targetTrueMs, offsetMs) {
+function waitUntilExact(targetTrueMs, offsetMs, shouldAbortFn = null) {
   return new Promise((resolve) => {
     const tick = () => {
+      if (shouldAbortFn && shouldAbortFn()) return resolve();
       const remaining = targetTrueMs - (Date.now() + offsetMs);
       if (remaining <= 0) return resolve();
       if (remaining > 2000) {
-        setTimeout(tick, remaining - 1000);
+        setTimeout(tick, Math.min(remaining - 1000, 1000));
       } else if (remaining > 40) {
         setTimeout(tick, 8);
       } else {
@@ -247,12 +243,80 @@ function bareJid(jid) {
   return jid.replace(/:\d+@/, '@');
 }
 
-async function sendNaturalHumanText(sock, jid, exactText) {
+/**
+ * Sends plain text with an official WhatsApp Web V2 message ID (3EB0...)
+ * AND awaits the real WhatsApp server `<ack class="message" id="...">` frame:
+ * - Returns `{ ok: true, msgId, serverT, rttMs }` ONLY when WhatsApp server
+ *   confirms the message was accepted & written (no `attrs.error`).
+ * - Returns `{ ok: false, msgId, reason }` if server rejected it (e.g. `error=403`
+ *   when group is locked) or if the socket disconnected/failed before server ACK.
+ */
+async function sendAndConfirmServerAck(sock, jid, exactText, ackTimeoutMs = 5200, onLateSuccess = null) {
   const msgId = generateMessageIDV2(sock.user?.id);
+  const tStart = Date.now();
+
   try {
     await sock.sendPresenceUpdate('paused', jid);
   } catch (_) {}
-  return await sock.sendMessage(jid, { text: exactText }, { messageId: msgId });
+
+  return await new Promise((resolve) => {
+    let settled = false;
+
+    const cleanup = () => {
+      try {
+        sock.ws?.off('CB:ack,class:message', onAckFrame);
+        sock.ws?.off('close', onWsClose);
+      } catch (_) {}
+    };
+
+    const finish = (result, keepLateWatcher = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!keepLateWatcher) {
+        cleanup();
+      }
+      resolve(result);
+    };
+
+    const onAckFrame = (node) => {
+      const attrs = node?.attrs || {};
+      if (attrs.id !== msgId) return;
+
+      if (attrs.error) {
+        cleanup();
+        finish({ ok: false, msgId, reason: `server_rejected_error_${attrs.error}` });
+      } else {
+        cleanup();
+        if (settled) {
+          // Late server ACK arrived after timeout: notify caller immediately so no more retries fire!
+          if (onLateSuccess) onLateSuccess({ msgId, serverT: attrs.t, rttMs: Date.now() - tStart });
+          return;
+        }
+        finish({ ok: true, msgId, serverT: attrs.t || '', rttMs: Date.now() - tStart });
+      }
+    };
+
+    const onWsClose = () => {
+      finish({ ok: false, msgId, reason: 'websocket_closed_before_ack' });
+    };
+
+    const timer = setTimeout(() => {
+      // Keep onAckFrame attached in case a delayed server ACK arrives a moment later
+      finish({ ok: false, msgId, reason: 'ack_timeout' }, true);
+    }, ackTimeoutMs);
+
+    try {
+      sock.ws?.on('CB:ack,class:message', onAckFrame);
+      sock.ws?.on('close', onWsClose);
+    } catch (_) {}
+
+    sock
+      .sendMessage(jid, { text: exactText }, { messageId: msgId })
+      .catch((err) => {
+        finish({ ok: false, msgId, reason: err?.message || String(err) });
+      });
+  });
 }
 
 async function run() {
@@ -300,7 +364,13 @@ async function run() {
   let consecutiveCloses = 0;
   let workflowStarted = false;
   let completed = false;
-  let unlockResolvers = [];
+  let unlockWakeResolvers = [];
+
+  function triggerUnlockWake() {
+    const list = unlockWakeResolvers;
+    unlockWakeResolvers = [];
+    list.forEach((fn) => fn());
+  }
 
   async function waitForSocketOpen(timeoutMs = 20000) {
     if (socketOpen && activeSock) return activeSock;
@@ -345,9 +415,6 @@ async function run() {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      // CRITICAL FIX: Disable peer retry/placeholder resend requests on incoming
-      // week-old queued messages so Baileys never throws Boom('bad-request')
-      // inside unawaited retryMutex!
       maxMsgRetryCount: 0,
       shouldSyncHistoryMessage: () => false,
       shouldIgnoreJid: (jid) =>
@@ -365,9 +432,7 @@ async function run() {
         }
         if (u.id === config.groupId && u.announce === false) {
           log('Detected real-time group UNLOCK event!');
-          const resolvers = unlockResolvers;
-          unlockResolvers = [];
-          resolvers.forEach((fn) => fn());
+          triggerUnlockWake();
         }
       }
     });
@@ -399,8 +464,6 @@ async function run() {
           process.exit(1);
         }
 
-        // CRITICAL FIX for Dec 6 (status=405 outdated protocol version):
-        // Switch version source automatically and bail after 8 failures instead of looping 30m!
         if (statusCode === 405) {
           consecutive405 += 1;
           if (consecutive405 >= 8) {
@@ -438,6 +501,27 @@ async function run() {
     });
   }
 
+  async function checkIsGroupLockedForMe(sock, groupId) {
+    try {
+      const meta = await Promise.race([
+        sock.groupMetadata(groupId),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('metadata_timeout')), 2500)),
+      ]);
+      if (meta) groupMetaCache.set(groupId, meta);
+      if (meta?.announce) {
+        const meBare = bareJid(sock.user?.id);
+        const meLid = bareJid(sock.user?.lid);
+        const meP = (meta.participants || []).find((p) => {
+          const pid = bareJid(p.id);
+          return pid === meBare || (meLid && pid === meLid);
+        });
+        const isAdmin = Boolean(meP?.admin === 'admin' || meP?.admin === 'superadmin');
+        if (!isAdmin) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   async function runWorkflowCoordinator() {
     const sock = await waitForSocketOpen(20000);
     const { target, allGroups, groupsObj } = await findGroup(sock, config);
@@ -452,7 +536,6 @@ async function run() {
       return;
     }
 
-    // Populate cachedGroupMetadata for zero-latency sendMessage
     for (const [gid, meta] of Object.entries(groupsObj || {})) {
       groupMetaCache.set(gid, meta);
     }
@@ -484,6 +567,11 @@ async function run() {
       process.exit(0);
     }
 
+    const totalAttempts = Math.max(1, Number(config.post1pmAttempts ?? 20));
+    const windowSeconds = Math.max(10, Number(config.post1pmWindowSeconds ?? 120));
+    const windowMs = windowSeconds * 1000;
+    const intervalMs = totalAttempts > 1 ? Math.floor(windowMs / totalAttempts) : 0;
+
     if (isDryRun) {
       const nowTrue = Date.now() + offsetMs;
       const { targetUtcMs } = computeTargetTime(nowTrue, config, jitterMs);
@@ -491,9 +579,13 @@ async function run() {
         `DRY-RUN OK! Local Time (UTC+${config.timezoneOffsetHours}): ${formatLocalClock(
           nowTrue,
           config.timezoneOffsetHours
-        )} | Target: ${formatLocalClock(targetUtcMs, config.timezoneOffsetHours)}`
+        )} | Target #1: ${formatLocalClock(
+          targetUtcMs,
+          config.timezoneOffsetHours
+        )} | Retry schedule: ${totalAttempts} attempts over ${windowSeconds}s (every ${(intervalMs / 1000).toFixed(
+          1
+        )}s, hard-stop on first confirmed server write ACK)`
       );
-      // Wait 4s so any queued offline stanzas flush & rotate Signal keys cleanly
       await new Promise((r) => setTimeout(r, 4000));
       await persistAndExit(0);
       return;
@@ -502,7 +594,7 @@ async function run() {
     if (isTestMe) {
       const liveSock = await waitForSocketOpen(15000);
       const selfJid = bareJid(liveSock.user.id);
-      log(`Sending exact message "${config.messageText}" (with zero additions) to your own chat (${selfJid})...`);
+      log(`Sending exact message "${config.messageText}" to self-chat (${selfJid}) and verifying Server ACK...`);
       if (config.simulateHumanTyping !== false) {
         try {
           await liveSock.sendPresenceUpdate('available');
@@ -510,37 +602,45 @@ async function run() {
           await new Promise((r) => setTimeout(r, randomIntInclusive(900, 1500)));
         } catch (_) {}
       }
-      await sendNaturalHumanText(liveSock, selfJid, config.messageText);
-      log('Exact message delivered cleanly! Waiting 3s before saving session...');
+      const res = await sendAndConfirmServerAck(liveSock, selfJid, config.messageText, 6000);
+      if (!res.ok) {
+        log(`Self-test send did not receive clean ACK: ${res.reason}`);
+        await persistAndExit(1);
+        return;
+      }
+      log(`CONFIRMED Server Write ACK (msgId=${res.msgId}, rtt=${res.rttMs}ms)! Stopping immediately with zero extra attempts.`);
       await new Promise((r) => setTimeout(r, 3000));
       await persistAndExit(0);
       return;
     }
 
-    // LIVE MODE
+    // LIVE MODE:
+    // 20 attempts distributed evenly across the first 2 minutes after 1:00:00 PM (every 6s),
+    // stopping IMMEDIATELY and permanently as soon as 1 write receives WhatsApp Server ACK!
     const nowTrue = Date.now() + offsetMs;
-    const { dateStr: todayStr, targetUtcMs } = computeTargetTime(nowTrue, config, jitterMs);
-    const waitMs = targetUtcMs - nowTrue;
+    const { dateStr: todayStr, targetUtcMs: baseTargetUtcMs } = computeTargetTime(nowTrue, config, jitterMs);
+    const endOfWindowUtcMs = baseTargetUtcMs + windowMs;
 
-    if (waitMs < -5 * 60 * 1000) {
+    if (nowTrue > endOfWindowUtcMs + 1000) {
       log(
-        `Current time (${formatLocalClock(nowTrue, config.timezoneOffsetHours)}) is >5 min past target (${formatLocalClock(
-          targetUtcMs,
+        `Current time (${formatLocalClock(nowTrue, config.timezoneOffsetHours)}) is past the 2-minute window ending at ${formatLocalClock(
+          endOfWindowUtcMs,
           config.timezoneOffsetHours
-        )}). Exiting safely without sending.`
+        )}. Exiting safely without sending.`
       );
       await persistAndExit(0);
       return;
     }
 
-    if (waitMs > 15000) {
+    const initialWaitMs = baseTargetUtcMs - nowTrue;
+    if (initialWaitMs > 15000) {
       log(
-        `Waiting ${((waitMs - 12000) / 1000).toFixed(1)}s until warm-up before ${formatLocalClock(
-          targetUtcMs,
+        `Waiting ${((initialWaitMs - 12000) / 1000).toFixed(1)}s until warm-up before ${formatLocalClock(
+          baseTargetUtcMs,
           config.timezoneOffsetHours
-        )}...`
+        )} (${totalAttempts} attempts armed across ${windowSeconds}s)...`
       );
-      await waitUntilExact(targetUtcMs - 12000, offsetMs);
+      await waitUntilExact(baseTargetUtcMs - 12000, offsetMs);
       try {
         const warmSock = await waitForSocketOpen(10000);
         const freshMeta = await warmSock.groupMetadata(config.groupId);
@@ -552,8 +652,8 @@ async function run() {
     }
 
     const typingLeadMs = randomIntInclusive(2600, 3800);
-    if (config.simulateHumanTyping !== false && targetUtcMs - typingLeadMs > Date.now() + offsetMs) {
-      await waitUntilExact(targetUtcMs - typingLeadMs, offsetMs);
+    if (config.simulateHumanTyping !== false && baseTargetUtcMs - typingLeadMs > Date.now() + offsetMs) {
+      await waitUntilExact(baseTargetUtcMs - typingLeadMs, offsetMs);
       try {
         const typeSock = await waitForSocketOpen(5000);
         await typeSock.sendPresenceUpdate('available');
@@ -561,77 +661,124 @@ async function run() {
       } catch (_) {}
     }
 
-    if (targetUtcMs > Date.now() + offsetMs) {
-      log(`Final precision countdown to ${formatLocalClock(targetUtcMs, config.timezoneOffsetHours)}...`);
-      await waitUntilExact(targetUtcMs, offsetMs);
+    // Build the 20 scheduled attempt timestamps across [13:00:00, 13:02:00)
+    const slotTimes = [];
+    for (let i = 0; i < totalAttempts; i++) {
+      const slotJitter = i === 0 ? 0 : randomIntInclusive(-180, 180);
+      slotTimes.push(baseTargetUtcMs + i * intervalMs + slotJitter);
     }
 
-    let sent = false;
-    const deadline = Date.now() + (config.maxWaitUnlockMinutes || 5) * 60 * 1000;
+    let confirmedWritten = false;
 
-    const attemptSend = async () => {
-      if (sent) return true;
-      try {
-        const liveSock = await waitForSocketOpen(8000);
-        const fireTrue = Date.now() + offsetMs;
-        await sendNaturalHumanText(liveSock, config.groupId, config.messageText);
-        sent = true;
-        log(
-          `SUCCESS! Sent exact text "${config.messageText}" to "${target.subject}" at ${formatLocalClock(
-            fireTrue,
-            config.timezoneOffsetHours
-          )}!`
-        );
-        config.lastSentDate = todayStr;
-        saveConfig(config);
-        return true;
-      } catch (err) {
-        log(`Send attempt failed (retrying): ${err.message}`);
-        return false;
-      }
+    const markSuccessAndRecord = (attemptIdx, info) => {
+      if (confirmedWritten) return;
+      confirmedWritten = true;
+      config.lastSentDate = todayStr;
+      saveConfig(config);
+      const fireTrue = Date.now() + offsetMs;
+      log(
+        `SUCCESS on Attempt #${attemptIdx}/${totalAttempts}! Server confirmed write of "${config.messageText}" to "${target.subject}" at ${formatLocalClock(
+          fireTrue,
+          config.timezoneOffsetHours
+        )} (msgId=${info.msgId}, ackRtt=${info.rttMs}ms). Stopping all remaining attempts immediately!`
+      );
+      triggerUnlockWake();
     };
 
-    while (!sent && Date.now() < deadline) {
-      let lockedForMe = false;
-      try {
-        const liveSock = await waitForSocketOpen(8000);
-        const meta = await liveSock.groupMetadata(config.groupId);
-        if (meta) groupMetaCache.set(config.groupId, meta);
-        if (meta?.announce) {
-          const meBare = bareJid(liveSock.user?.id);
-          const meLid = bareJid(liveSock.user?.lid);
-          const meP = (meta.participants || []).find((p) => {
-            const pid = bareJid(p.id);
-            return pid === meBare || (meLid && pid === meLid);
-          });
-          const isAdmin = Boolean(meP?.admin === 'admin' || meP?.admin === 'superadmin');
-          if (!isAdmin) lockedForMe = true;
-        }
-      } catch (_) {}
+    for (let i = 0; i < totalAttempts; i++) {
+      if (confirmedWritten) break;
 
-      if (!lockedForMe) {
-        if (await attemptSend()) break;
-      } else {
-        log('Group is still Admins-Only locked; waiting up to 250ms or instant unlock event...');
+      const attemptNum = i + 1;
+      const slotUtcMs = slotTimes[i];
+      const nowBeforeWait = Date.now() + offsetMs;
+
+      // If bot restarted mid-window (e.g., at 13:00:35), skip slots already >4s in the past
+      if (i < totalAttempts - 1 && nowBeforeWait - slotUtcMs > 4000) {
+        continue;
       }
 
-      // Wait 250ms OR wake immediately if real-time groups.update unlock event arrives!
-      await new Promise((resolve) => {
-        const t = setTimeout(resolve, 250);
-        unlockResolvers.push(() => {
-          clearTimeout(t);
-          resolve();
-        });
-      });
+      if (slotUtcMs > nowBeforeWait) {
+        await waitUntilExact(slotUtcMs, offsetMs, () => confirmedWritten);
+      }
+
+      if (confirmedWritten) break;
+
+      let liveSock;
+      try {
+        liveSock = await waitForSocketOpen(5000);
+      } catch (e) {
+        log(`[Attempt #${attemptNum}/${totalAttempts}] Socket still reconnecting (${e.message}) — will retry on next slot.`);
+        continue;
+      }
+
+      // Check if group is locked (Admins Only) before transmitting
+      const locked = await checkIsGroupLockedForMe(liveSock, config.groupId);
+      if (confirmedWritten) break;
+
+      if (locked) {
+        const nowClock = formatLocalClock(Date.now() + offsetMs, config.timezoneOffsetHours);
+        log(`[Attempt #${attemptNum}/${totalAttempts}] Group is still locked (Admins Only) at ${nowClock}.`);
+        // If a real-time unlock arrives before the next 6s slot, wake early to send immediately!
+        if (i < totalAttempts - 1) {
+          const nextSlotMs = slotTimes[i + 1];
+          const sleepMs = Math.max(0, nextSlotMs - (Date.now() + offsetMs));
+          if (sleepMs > 0) {
+            let unlockedEarly = false;
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, sleepMs);
+              unlockWakeResolvers.push(() => {
+                unlockedEarly = true;
+                clearTimeout(t);
+                resolve();
+              });
+            });
+            if (unlockedEarly && !confirmedWritten) {
+              log(`[Attempt #${attemptNum} -> #${attemptNum + 1}] Group unlocked mid-slot! Advancing immediately...`);
+              // Re-align next slot to fire immediately right now
+              slotTimes[i + 1] = Date.now() + offsetMs;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Group is open: transmit and await real WhatsApp Server Write ACK
+      const result = await sendAndConfirmServerAck(
+        liveSock,
+        config.groupId,
+        config.messageText,
+        5200,
+        (lateInfo) => markSuccessAndRecord(attemptNum, lateInfo)
+      );
+
+      if (result.ok || confirmedWritten) {
+        markSuccessAndRecord(attemptNum, result);
+        break; // HARD STOP: never attempt again once writing succeeded!
+      }
+
+      // If ack timed out on an open socket without an explicit error/close, wait a brief extra safety
+      // buffer before next slot in case server ACK arrives slightly late (prevents duplicate messages).
+      if (result.reason === 'ack_timeout' && socketOpen) {
+        log(`[Attempt #${attemptNum}/${totalAttempts}] Waiting 1.5s extra for possible delayed server ACK...`);
+        await new Promise((r) => setTimeout(r, 1500));
+        if (confirmedWritten) break;
+      }
+
+      log(
+        `[Attempt #${attemptNum}/${totalAttempts}] Write not confirmed (${result.reason}) at ${formatLocalClock(
+          Date.now() + offsetMs,
+          config.timezoneOffsetHours
+        )}.`
+      );
     }
 
-    if (!sent) {
-      log('ERROR: Could not send message within unlock wait window.');
+    if (!confirmedWritten) {
+      log(`ERROR: Completed all ${totalAttempts} attempts over ${windowSeconds}s without confirmed server write.`);
       await persistAndExit(1);
       return;
     }
 
-    log('Waiting 4 seconds to guarantee WhatsApp server delivery & ratchet sync...');
+    log('Waiting 4 seconds to guarantee WhatsApp session & ratchet sync...');
     await new Promise((r) => setTimeout(r, 4000));
     await persistAndExit(0);
   }

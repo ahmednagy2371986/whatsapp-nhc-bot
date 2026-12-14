@@ -8,7 +8,8 @@
   "targetSecond": 0,
   "minJitterMs": 120,
   "maxJitterMs": 380,
+  "post1pmAttempts": 20,
+  "post1pmWindowSeconds": 120,
   "simulateHumanTyping": true,
-  "maxWaitUnlockMinutes": 5,
   "lastSentDate": ""
 }
