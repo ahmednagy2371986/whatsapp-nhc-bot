@@ -13,7 +13,7 @@
     "decrypt": "node session-crypto.mjs decrypt"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "^7.2.2",
     "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0"
   }

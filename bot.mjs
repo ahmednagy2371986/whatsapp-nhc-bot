@@ -283,13 +283,15 @@ async function sendAndConfirmServerAck(sock, jid, exactText, ackTimeoutMs = 5200
       const attrs = node?.attrs || {};
       if (attrs.id !== msgId) return;
 
-      if (attrs.error) {
+      const errChild = Array.isArray(node?.content) ? node.content.find((c) => c?.tag === 'error') : null;
+      const errCode = attrs.error || errChild?.attrs?.code || (errChild ? 'error_node' : '');
+
+      if (errCode) {
         cleanup();
-        finish({ ok: false, msgId, reason: `server_rejected_error_${attrs.error}` });
+        finish({ ok: false, msgId, reason: `server_rejected_error_${errCode}` });
       } else {
         cleanup();
         if (settled) {
-          // Late server ACK arrived after timeout: notify caller immediately so no more retries fire!
           if (onLateSuccess) onLateSuccess({ msgId, serverT: attrs.t, rttMs: Date.now() - tStart });
           return;
         }
