@@ -9,8 +9,12 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   generateMessageIDV2,
+  isJidBroadcast,
+  isJidNewsletter,
+  isJidStatusBroadcast,
 } from '@whiskeysockets/baileys';
 import {
   AUTH_DIR,
@@ -26,6 +30,18 @@ const CONFIG_PATH = path.join(__dirname, 'config.json');
 function log(msg) {
   console.log(`[${new Date().toISOString()}] ${msg}`);
 }
+
+// Global crash shield: never allow internal unawaited Baileys background tasks
+// (such as week-old offline message retry/placeholder requests) to crash Node.js.
+process.on('unhandledRejection', (reason) => {
+  const msg = reason?.stack || reason?.message || String(reason);
+  log(`[Shield] Suppressed background unhandledRejection: ${msg.split('\n')[0]}`);
+});
+
+process.on('uncaughtException', (err) => {
+  const msg = err?.stack || err?.message || String(err);
+  log(`[Shield] Suppressed background uncaughtException: ${msg.split('\n')[0]}`);
+});
 
 function loadConfig() {
   return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
@@ -107,16 +123,42 @@ async function syncClockOffset() {
   return 0;
 }
 
+/**
+ * Resolves the live WhatsApp Web protocol version directly from web.whatsapp.com
+ * first (preventing status=405 when static Baileys JSON lags behind Meta),
+ * with fallback to fetchLatestBaileysVersion.
+ */
+async function resolveWaWebVersion(preferFallback = false) {
+  if (!preferFallback && typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const live = await Promise.race([
+        fetchLatestWaWebVersion(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 5000)),
+      ]);
+      if (Array.isArray(live?.version) && live.version.length === 3) {
+        log(`Resolved LIVE WhatsApp Web version: v${live.version.join('.')}`);
+        return live.version;
+      }
+    } catch (e) {
+      log(`fetchLatestWaWebVersion fallback (${e.message})`);
+    }
+  }
+  try {
+    const fallback = await fetchLatestBaileysVersion();
+    if (Array.isArray(fallback?.version)) {
+      log(`Resolved Baileys fallback version: v${fallback.version.join('.')}`);
+      return fallback.version;
+    }
+  } catch (_) {}
+  return [2, 3000, 1058925602];
+}
+
 function randomIntInclusive(min, max) {
   const lo = Math.min(min, max);
   const hi = Math.max(min, max);
   return crypto.randomInt(lo, hi + 1);
 }
 
-/**
- * Computes today's date string (YYYY-MM-DD) and exact UTC epoch ms for
- * targetHour24:targetMinute:targetSecond + natural human reaction jitter.
- */
 function computeTargetTime(trueNowMs, cfg, jitterMs = 0) {
   const tzOffsetMs = (cfg.timezoneOffsetHours ?? 3) * 3600 * 1000;
   const localShifted = new Date(trueNowMs + tzOffsetMs);
@@ -171,38 +213,33 @@ async function findGroup(sock, cfg) {
   const groups = Object.values(groupsObj || {});
   const targetNorm = normalizeName(cfg.groupName);
 
-  // 1. Exact normalized subject match first (handles renames or new groups cleanly)
   let match = groups.find((g) => normalizeName(g.subject) === targetNorm);
-  if (match) return { target: match, allGroups: groups };
+  if (match) return { target: match, allGroups: groups, groupsObj };
 
-  // 2. Saved groupId if its subject still contains target or if groupName didn't match directly
   if (cfg.groupId && groupsObj[cfg.groupId]) {
     const byId = groupsObj[cfg.groupId];
     if (normalizeName(byId.subject).includes(targetNorm)) {
-      return { target: byId, allGroups: groups };
+      return { target: byId, allGroups: groups, groupsObj };
     }
   }
 
-  // 3. Substring normalized match
   match = groups.find((g) => normalizeName(g.subject).includes(targetNorm));
-  if (match) return { target: match, allGroups: groups };
+  if (match) return { target: match, allGroups: groups, groupsObj };
 
-  // 4. All-tokens normalized match
   const tokens = targetNorm.split(' ').filter(Boolean);
   if (tokens.length > 0) {
     match = groups.find((g) => {
       const gNorm = normalizeName(g.subject);
       return tokens.every((t) => gNorm.includes(t));
     });
-    if (match) return { target: match, allGroups: groups };
+    if (match) return { target: match, allGroups: groups, groupsObj };
   }
 
-  // 5. Fallback to saved groupId if group was temporarily renamed with emojis/other text
   if (cfg.groupId && groupsObj[cfg.groupId]) {
-    return { target: groupsObj[cfg.groupId], allGroups: groups };
+    return { target: groupsObj[cfg.groupId], allGroups: groups, groupsObj };
   }
 
-  return { target: null, allGroups: groups };
+  return { target: null, allGroups: groups, groupsObj };
 }
 
 function bareJid(jid) {
@@ -210,22 +247,12 @@ function bareJid(jid) {
   return jid.replace(/:\d+@/, '@');
 }
 
-/**
- * Sends plain text strictly as a natural human WhatsApp Web message:
- * - Exact text only (zero extra prefixes/suffixes/link previews)
- * - Official WhatsApp Web V2 message ID (3EB0...)
- * - Clears typing state cleanly
- */
 async function sendNaturalHumanText(sock, jid, exactText) {
   const msgId = generateMessageIDV2(sock.user?.id);
   try {
     await sock.sendPresenceUpdate('paused', jid);
   } catch (_) {}
-  return await sock.sendMessage(
-    jid,
-    { text: exactText },
-    { messageId: msgId }
-  );
+  return await sock.sendMessage(jid, { text: exactText }, { messageId: msgId });
 }
 
 async function run() {
@@ -242,7 +269,6 @@ async function run() {
   const keyHex = getOrCreateKeyHex(isSetup);
 
   if (isSetup) {
-    // Always start with a clean auth_info directory during setup so a fresh QR is shown
     if (fs.existsSync(AUTH_DIR)) {
       fs.rmSync(AUTH_DIR, { recursive: true, force: true });
     }
@@ -265,18 +291,34 @@ async function run() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-  log(`Using WhatsApp Web protocol v${version.join('.')}`);
+  let waVersion = await resolveWaWebVersion(false);
 
+  const groupMetaCache = new Map();
   let activeSock = null;
-  let taskRunning = false;
+  let socketOpen = false;
+  let consecutive405 = 0;
+  let consecutiveCloses = 0;
+  let workflowStarted = false;
   let completed = false;
+  let unlockResolvers = [];
+
+  async function waitForSocketOpen(timeoutMs = 20000) {
+    if (socketOpen && activeSock) return activeSock;
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (socketOpen && activeSock) return activeSock;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error('Timed out waiting for WhatsApp WebSocket to open');
+  }
 
   async function persistAndExit(code = 0) {
     if (completed) return;
     completed = true;
     try {
-      await activeSock?.sendPresenceUpdate('unavailable');
+      if (socketOpen && activeSock) {
+        await activeSock.sendPresenceUpdate('unavailable');
+      }
     } catch (_) {}
     try {
       const n = encryptAuthFolder(keyHex);
@@ -291,8 +333,11 @@ async function run() {
   }
 
   function startSocket() {
+    if (completed) return;
+    socketOpen = false;
+
     const sock = makeWASocket({
-      version,
+      version: waVersion,
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
@@ -300,10 +345,32 @@ async function run() {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
+      // CRITICAL FIX: Disable peer retry/placeholder resend requests on incoming
+      // week-old queued messages so Baileys never throws Boom('bad-request')
+      // inside unawaited retryMutex!
+      maxMsgRetryCount: 0,
+      shouldSyncHistoryMessage: () => false,
+      shouldIgnoreJid: (jid) =>
+        Boolean(isJidBroadcast(jid) || isJidNewsletter(jid) || isJidStatusBroadcast?.(jid)),
+      cachedGroupMetadata: async (jid) => groupMetaCache.get(jid),
     });
     activeSock = sock;
 
     sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('groups.update', (updates) => {
+      for (const u of updates || []) {
+        if (u.id && groupMetaCache.has(u.id)) {
+          groupMetaCache.set(u.id, { ...groupMetaCache.get(u.id), ...u });
+        }
+        if (u.id === config.groupId && u.announce === false) {
+          log('Detected real-time group UNLOCK event!');
+          const resolvers = unlockResolvers;
+          unlockResolvers = [];
+          resolvers.forEach((fn) => fn());
+        }
+      }
+    });
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
@@ -321,33 +388,60 @@ async function run() {
       }
 
       if (connection === 'close') {
+        socketOpen = false;
         if (completed) return;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        log(`Connection closed (status=${statusCode}).`);
+        consecutiveCloses += 1;
+        log(`Connection closed (status=${statusCode}, attempt=${consecutiveCloses}).`);
+
         if (statusCode === DisconnectReason.loggedOut) {
-          log('ERROR: Device was logged out from WhatsApp. Re-run `npm run setup`.');
+          log('ERROR: Device was logged out from WhatsApp (401). Re-run `npm run setup`.');
           process.exit(1);
         }
-        log('Reconnecting socket...');
-        setTimeout(startSocket, 800);
+
+        // CRITICAL FIX for Dec 6 (status=405 outdated protocol version):
+        // Switch version source automatically and bail after 8 failures instead of looping 30m!
+        if (statusCode === 405) {
+          consecutive405 += 1;
+          if (consecutive405 >= 8) {
+            log('ERROR: Repeated status=405 protocol rejection after version fallbacks. Aborting.');
+            process.exit(1);
+          }
+          waVersion = await resolveWaWebVersion(consecutive405 % 2 === 1);
+          log(`Switched WhatsApp Web protocol after 405 -> v${waVersion.join('.')}`);
+        }
+
+        if (consecutiveCloses >= 20) {
+          log('ERROR: Too many consecutive connection drops (20). Aborting.');
+          process.exit(1);
+        }
+
+        const backoffMs = Math.min(800 * consecutiveCloses, 4000);
+        log(`Reconnecting socket in ${backoffMs}ms...`);
+        setTimeout(startSocket, backoffMs);
       }
 
-      if (connection === 'open' && !taskRunning && !completed) {
-        taskRunning = true;
-        try {
-          await onConnected(sock);
-        } catch (err) {
-          log(`Runtime error: ${err.stack || err.message}`);
-          await persistAndExit(1);
+      if (connection === 'open') {
+        socketOpen = true;
+        consecutive405 = 0;
+        consecutiveCloses = 0;
+        log(`Connected to WhatsApp as: ${sock.user?.id || 'unknown'}`);
+
+        if (!workflowStarted && !completed) {
+          workflowStarted = true;
+          runWorkflowCoordinator().catch(async (err) => {
+            log(`Coordinator error: ${err.stack || err.message}`);
+            await persistAndExit(1);
+          });
         }
       }
     });
   }
 
-  async function onConnected(sock) {
-    log(`Connected to WhatsApp as: ${sock.user?.id || 'unknown'}`);
+  async function runWorkflowCoordinator() {
+    const sock = await waitForSocketOpen(20000);
+    const { target, allGroups, groupsObj } = await findGroup(sock, config);
 
-    const { target, allGroups } = await findGroup(sock, config);
     if (!target) {
       log(`ERROR: Could not find group matching "${config.groupName}".`);
       log(`Found ${allGroups.length} groups on your account:`);
@@ -356,6 +450,11 @@ async function run() {
       });
       await persistAndExit(1);
       return;
+    }
+
+    // Populate cachedGroupMetadata for zero-latency sendMessage
+    for (const [gid, meta] of Object.entries(groupsObj || {})) {
+      groupMetaCache.set(gid, meta);
     }
 
     log(`Matched Group: "${target.subject}" (${target.id})`);
@@ -380,7 +479,7 @@ async function run() {
       console.log('====================================================================\n');
       completed = true;
       try {
-        sock.end(undefined);
+        activeSock?.end(undefined);
       } catch (_) {}
       process.exit(0);
     }
@@ -394,29 +493,31 @@ async function run() {
           config.timezoneOffsetHours
         )} | Target: ${formatLocalClock(targetUtcMs, config.timezoneOffsetHours)}`
       );
-      await new Promise((r) => setTimeout(r, 2000));
+      // Wait 4s so any queued offline stanzas flush & rotate Signal keys cleanly
+      await new Promise((r) => setTimeout(r, 4000));
       await persistAndExit(0);
       return;
     }
 
     if (isTestMe) {
-      const selfJid = bareJid(sock.user.id);
+      const liveSock = await waitForSocketOpen(15000);
+      const selfJid = bareJid(liveSock.user.id);
       log(`Sending exact message "${config.messageText}" (with zero additions) to your own chat (${selfJid})...`);
       if (config.simulateHumanTyping !== false) {
         try {
-          await sock.sendPresenceUpdate('available');
-          await sock.sendPresenceUpdate('composing', selfJid);
+          await liveSock.sendPresenceUpdate('available');
+          await liveSock.sendPresenceUpdate('composing', selfJid);
           await new Promise((r) => setTimeout(r, randomIntInclusive(900, 1500)));
         } catch (_) {}
       }
-      await sendNaturalHumanText(sock, selfJid, config.messageText);
+      await sendNaturalHumanText(liveSock, selfJid, config.messageText);
       log('Exact message delivered cleanly! Waiting 3s before saving session...');
       await new Promise((r) => setTimeout(r, 3000));
       await persistAndExit(0);
       return;
     }
 
-    // LIVE MODE: Wait until 13:00:00 + natural jitter (UTC+3) and send strictly "ناجى"
+    // LIVE MODE
     const nowTrue = Date.now() + offsetMs;
     const { dateStr: todayStr, targetUtcMs } = computeTargetTime(nowTrue, config, jitterMs);
     const waitMs = targetUtcMs - nowTrue;
@@ -441,18 +542,22 @@ async function run() {
       );
       await waitUntilExact(targetUtcMs - 12000, offsetMs);
       try {
-        await activeSock.groupMetadata(config.groupId);
+        const warmSock = await waitForSocketOpen(10000);
+        const freshMeta = await warmSock.groupMetadata(config.groupId);
+        if (freshMeta) groupMetaCache.set(config.groupId, freshMeta);
         log('Pre-1:00 PM socket & group metadata warm-up complete.');
-      } catch (_) {}
+      } catch (e) {
+        log(`Warm-up metadata check note: ${e.message}`);
+      }
     }
 
-    // Natural human presence & typing 3.2 seconds before 1:00 PM
     const typingLeadMs = randomIntInclusive(2600, 3800);
     if (config.simulateHumanTyping !== false && targetUtcMs - typingLeadMs > Date.now() + offsetMs) {
       await waitUntilExact(targetUtcMs - typingLeadMs, offsetMs);
       try {
-        await activeSock.sendPresenceUpdate('available');
-        await activeSock.sendPresenceUpdate('composing', config.groupId);
+        const typeSock = await waitForSocketOpen(5000);
+        await typeSock.sendPresenceUpdate('available');
+        await typeSock.sendPresenceUpdate('composing', config.groupId);
       } catch (_) {}
     }
 
@@ -467,8 +572,9 @@ async function run() {
     const attemptSend = async () => {
       if (sent) return true;
       try {
+        const liveSock = await waitForSocketOpen(8000);
         const fireTrue = Date.now() + offsetMs;
-        await sendNaturalHumanText(activeSock, config.groupId, config.messageText);
+        await sendNaturalHumanText(liveSock, config.groupId, config.messageText);
         sent = true;
         log(
           `SUCCESS! Sent exact text "${config.messageText}" to "${target.subject}" at ${formatLocalClock(
@@ -485,25 +591,15 @@ async function run() {
       }
     };
 
-    activeSock.ev.on('groups.update', async (updates) => {
-      for (const u of updates) {
-        if (u.id === config.groupId && u.announce === false && !sent) {
-          log('Detected group UNLOCK event! Sending immediately...');
-          if (await attemptSend()) {
-            await new Promise((r) => setTimeout(r, 4000));
-            await persistAndExit(0);
-          }
-        }
-      }
-    });
-
     while (!sent && Date.now() < deadline) {
       let lockedForMe = false;
       try {
-        const meta = await activeSock.groupMetadata(config.groupId);
+        const liveSock = await waitForSocketOpen(8000);
+        const meta = await liveSock.groupMetadata(config.groupId);
+        if (meta) groupMetaCache.set(config.groupId, meta);
         if (meta?.announce) {
-          const meBare = bareJid(activeSock.user?.id);
-          const meLid = bareJid(activeSock.user?.lid);
+          const meBare = bareJid(liveSock.user?.id);
+          const meLid = bareJid(liveSock.user?.lid);
           const meP = (meta.participants || []).find((p) => {
             const pid = bareJid(p.id);
             return pid === meBare || (meLid && pid === meLid);
@@ -516,10 +612,17 @@ async function run() {
       if (!lockedForMe) {
         if (await attemptSend()) break;
       } else {
-        log('Group is still Admins-Only locked; checking again in 250ms...');
+        log('Group is still Admins-Only locked; waiting up to 250ms or instant unlock event...');
       }
 
-      await new Promise((r) => setTimeout(r, 250));
+      // Wait 250ms OR wake immediately if real-time groups.update unlock event arrives!
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 250);
+        unlockResolvers.push(() => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
     }
 
     if (!sent) {
